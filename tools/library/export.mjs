@@ -6,9 +6,10 @@
 // (ADR-0011 as amended): a failure blocks a Final render and warns on a Draft.
 // Tours skip it. The Loop's shape is data-loop-shape on its entry root.
 // Usage: node tools/library/export.mjs <project-dir> <loop-entry> --draft|--final
-//          [--size <preset>|<W>x<H>] [--length <seconds>] [--fps <rate>]
+//          [--size <preset>|<W>x<H>] [--length <seconds>] [--fps <rate>] [--tilt <degrees>]
 //   e.g. node tools/library/export.mjs fixtures/hold-loop films/fixture/hold.html --draft --size Story
 // Size defaults to the Loop's primary Frame size; a Draft renders at half of it.
+// --tilt overrides the Loop's constant tilt, so one entry drafts at 0° and 8° (vr-loops 03).
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,6 +82,17 @@ export function scaleLength(html, length) {
     tag.replace(/(data-(?:start|duration)=")([^"]*)"/g, (_, attr, v) => `${attr}${scaled(v)}"`));
 }
 
+// Stamps settings over the Loop's own (data-settings on its entry root), as a Loop's settings override the Project's.
+const escapeAttr = (v) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+const unescapeAttr = (v) => v.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+export function stampSettings(html, overrides) {
+  return html.replace(/<div\b[^>]*data-composition-id[^>]*>/, (tag) => {
+    const own = tag.match(/ data-settings="([^"]*)"/);
+    const attr = ` data-settings="${escapeAttr(JSON.stringify({ ...(own ? JSON.parse(unescapeAttr(own[1])) : {}), ...overrides }))}"`;
+    return own ? tag.replace(own[0], attr) : tag.replace(/^<div\b/, `<div${attr}`);
+  });
+}
+
 // The Rendition's video bitrate: 5 Mbps unless the Loop is too long to fit the limit at it.
 export function renditionBitrate(duration, maxBytes = RENDITION_LIMIT) {
   return Math.min(RENDITION_BITRATE, Math.floor((maxBytes * 8 * HEADROOM) / duration));
@@ -97,13 +109,21 @@ function run(cmd, args, quiet) {
   });
 }
 
+// A Final's lossless frames are converted RGB→YUV with error diffusion (Quick
+// Loop's path, vr-loops ticket 02), which keeps dark shadows and glows from
+// banding where HyperFrames' own encode doesn't. PNGs carry no colour tags, so
+// the output is tagged BT.709 explicitly, as HyperFrames' encode is.
+const FROM_FRAMES = ["-vf", "scale=out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int+error_diffusion,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+  "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
+
 // The portfolio Rendition: H.264 High, yuv420p, faststart, no audio, two-pass to
 // the target bitrate. Its actual size is checked: an overshoot gets one re-encode
 // at a bitrate lowered by the overshoot, and a file still over is deleted.
-async function encodeRendition(input, output, { duration, maxBytes, work, quiet }) {
+// `input` is ffmpeg's input arguments: a video, or a Final's PNG sequence (`fromFrames`).
+async function encodeRendition(input, output, { duration, maxBytes, work, quiet, fromFrames }) {
   const encode = async (target) => {
     const bitrate = Math.max(MIN_BITRATE, Math.floor(target));
-    const common = ["-y", "-v", "error", "-i", input, "-an", "-c:v", "libx264", "-preset", "slow", "-profile:v", "high", "-pix_fmt", "yuv420p",
+    const common = ["-y", "-v", "error", ...input, "-an", ...(fromFrames ? FROM_FRAMES : []), "-c:v", "libx264", "-preset", "slow", "-profile:v", "high", "-pix_fmt", "yuv420p",
       "-b:v", String(bitrate), "-passlogfile", join(work, "x264")];
     await run("ffmpeg", [...common, "-pass", "1", "-f", "null", "-"], quiet);
     await run("ffmpeg", [...common, "-pass", "2", "-movflags", "+faststart", output], quiet);
@@ -118,7 +138,7 @@ async function encodeRendition(input, output, { duration, maxBytes, work, quiet 
   return bitrate;
 }
 
-export async function exportLoop({ project, entry, size: sizeSpec, length, fps = DEFAULT_FPS, final = false, outDir, maxBytes = RENDITION_LIMIT, quiet = false }) {
+export async function exportLoop({ project, entry, size: sizeSpec, length, tilt, fps = DEFAULT_FPS, final = false, outDir, maxBytes = RENDITION_LIMIT, quiet = false }) {
   const root = resolve(project);
   const entryPath = resolve(root, entry);
   if (!existsSync(entryPath)) throw new Error(`No Loop entry at ${entryPath}`);
@@ -128,19 +148,20 @@ export async function exportLoop({ project, entry, size: sizeSpec, length, fps =
   const html = readFileSync(entryPath, "utf8");
   const fullSize = sizeSpec ? frameSize(sizeSpec) : primaryFrameSize(html);
   const size = final ? fullSize : { width: even(fullSize.width / 2), height: even(fullSize.height / 2) };
+  if (tilt != null && !Number.isFinite(tilt)) throw new Error(`Tilt ${tilt}: use a number of degrees`);
   const timedHtml = length != null ? scaleLength(html, length) : html;
   const duration = loopDuration(timedHtml);
   const loop = basename(entryPath, ".html");
   const out = resolve(outDir || join(repo, "renders", "library", basename(root)));
   mkdirSync(out, { recursive: true });
-  // Length and frame rate join the name only when overridden, so no two exports share one.
-  const name = [loop, `${size.width}x${size.height}`, final ? "final" : "draft", length != null && `${duration}s`, fps !== DEFAULT_FPS && `${fps}fps`].filter(Boolean).join("-");
+  // Length, frame rate and tilt join the name only when overridden, so no two exports share one.
+  const name = [loop, `${size.width}x${size.height}`, final ? "final" : "draft", length != null && `${duration}s`, fps !== DEFAULT_FPS && `${fps}fps`, tilt != null && `tilt${tilt}`].filter(Boolean).join("-");
   const output = join(out, `${name}.mp4`);
 
   // Next to the entry, so its paths resolve exactly as the entry's do.
   const temp = join(dirname(entryPath), `.${loop}.export-${process.pid}-${Date.now()}.html`);
   const work = mkdtempSync(join(tmpdir(), "library-export-"));
-  writeFileSync(temp, stampSize(timedHtml, size));
+  writeFileSync(temp, stampSize(tilt != null ? stampSettings(timedHtml, { tilt }) : timedHtml, size));
   try {
     // The Seam check, before anything renders.
     const warnings = [];
@@ -154,11 +175,15 @@ export async function exportLoop({ project, entry, size: sizeSpec, length, fps =
     if (seam.shape !== "bookend" && seam.shape !== "tour") refuseOrWarn(`${loop} has no Loop shape (data-loop-shape="bookend" or "tour" on its root), so its Seam isn't checked.`);
     if (seam.checked && !seam.pass) refuseOrWarn(`Seam check failed for ${loop} (see ${seamImage}):\n  ${seam.failures.join("\n  ")}`);
 
-    const render = join(work, "render.mp4");
-    await run(process.execPath, [hfBin, "render", root, "--composition", relative(root, temp).replaceAll("\\", "/"), "--output", render,
-      "--fps", String(fps), "--crf", "10", "--quiet"], quiet);
-    const bitrate = await encodeRendition(render, output, { duration, maxBytes, work, quiet });
-    return { output, ...size, duration, fps, bitrate, seam: seam.checked ? { ...seam, image: seamImage } : null, warnings };
+    // A Draft takes HyperFrames' fast encode; a Final renders lossless frames for our own conversion.
+    const composition = relative(root, temp).replaceAll("\\", "/");
+    const source = final ? "png-sequence" : "video";
+    const rendered = join(work, final ? "frames" : "render.mp4");
+    await run(process.execPath, [hfBin, "render", root, "--composition", composition, "--output", rendered, "--fps", String(fps), "--quiet",
+      ...(final ? ["--format", "png-sequence"] : ["--crf", "10"])], quiet);
+    const input = final ? ["-framerate", String(fps), "-i", join(rendered, "frame_%06d.png")] : ["-i", rendered];
+    const bitrate = await encodeRendition(input, output, { duration, maxBytes, work, quiet, fromFrames: final });
+    return { output, ...size, duration, fps, tilt, bitrate, source, seam: seam.checked ? { ...seam, image: seamImage } : null, warnings };
   } finally {
     rmSync(temp, { force: true });
     rmSync(work, { recursive: true, force: true });
@@ -166,10 +191,10 @@ export async function exportLoop({ project, entry, size: sizeSpec, length, fps =
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const usage = "Usage: node tools/library/export.mjs <project-dir> <loop-entry> --draft|--final [--size <preset>|<W>x<H>] [--length <seconds>] [--fps <rate>]";
+  const usage = "Usage: node tools/library/export.mjs <project-dir> <loop-entry> --draft|--final [--size <preset>|<W>x<H>] [--length <seconds>] [--fps <rate>] [--tilt <degrees>]";
   let args;
   try {
-    args = parseArgs({ allowPositionals: true, options: { draft: { type: "boolean" }, final: { type: "boolean" }, size: { type: "string" }, length: { type: "string" }, fps: { type: "string" } } });
+    args = parseArgs({ allowPositionals: true, options: { draft: { type: "boolean" }, final: { type: "boolean" }, size: { type: "string" }, length: { type: "string" }, fps: { type: "string" }, tilt: { type: "string" } } });
   } catch (e) {
     console.error(`${e.message}\n${usage}`);
     process.exit(1);
@@ -179,7 +204,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.error(usage);
     process.exit(1);
   }
-  exportLoop({ project, entry, final: !!v.final, size: v.size, length: v.length != null ? Number(v.length) : undefined, fps: v.fps != null ? Number(v.fps) : DEFAULT_FPS })
+  exportLoop({ project, entry, final: !!v.final, size: v.size, length: v.length != null ? Number(v.length) : undefined, fps: v.fps != null ? Number(v.fps) : DEFAULT_FPS, tilt: v.tilt != null ? Number(v.tilt) : undefined })
     .then((r) => {
       if (r.seam?.pass) console.log(`Seam check passed; check it by eye: ${r.seam.image}`);
       console.log(`${v.final ? "Final" : "Draft"} ${r.width}x${r.height}, ${r.duration}s @ ${r.fps}fps, ${Math.round(r.bitrate / 1000)} kbps -> ${r.output}`);

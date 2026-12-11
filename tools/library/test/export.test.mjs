@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sync } from "../sync.mjs";
-import { exportLoop, frameSize, scaleLength, renditionBitrate, PRESETS, RENDITION_LIMIT } from "../export.mjs";
+import { exportLoop, frameSize, scaleLength, stampSettings, renditionBitrate, PRESETS, RENDITION_LIMIT } from "../export.mjs";
 import { checkSeam } from "../seam.mjs";
 import sharp from "sharp";
 
@@ -15,7 +15,7 @@ const project = join(repo, "fixtures", "hold-loop");
 
 const listFiles = (dir) => readdirSync(dir, { recursive: true }).map((f) => relative(dir, join(dir, f))).sort();
 const probe = (file) => {
-  const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate:format=duration,size", "-of", "json", file], { encoding: "utf8" });
+  const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,color_space,color_transfer,color_primaries:format=duration,size", "-of", "json", file], { encoding: "utf8" });
   const j = JSON.parse(r.stdout);
   return { ...j.streams[0], streams: j.streams.length, duration: Number(j.format.duration), size: Number(j.format.size) };
 };
@@ -64,6 +64,29 @@ test("a length change scales every host clip's start and duration, and the Loop'
   assert.throws(() => scaleLength(html, 0), /length/);
 });
 
+const rootSettings = (html) => JSON.parse(html.match(/<div\b[^>]*data-composition-id[^>]*>/)[0].match(/data-settings="([^"]*)"/)[1].replace(/&quot;/g, '"'));
+
+test("a settings override is stamped on the Loop's root over its own settings, and only there", () => {
+  const html = readFileSync(join(project, "films", "fixture", "hold-scroll.html"), "utf8");
+  const tilted = stampSettings(html, { tilt: 8 });
+  assert.deepEqual(rootSettings(tilted), { tilt: 8 });
+  assert.equal(tilted.match(/data-settings=/g).length, 1, "host clips untouched");
+  const own = html.replace(/(<div\b[^>]*data-composition-id)/, '$1 data-settings="{&quot;deviceFrame&quot;:&quot;browser&quot;,&quot;tilt&quot;:3}"');
+  assert.deepEqual(rootSettings(stampSettings(own, { tilt: 0 })), { deviceFrame: "browser", tilt: 0 });
+});
+
+test("the Seam check reads the Loop's tilt from its settings", async () => {
+  sync(project);
+  const html = readFileSync(join(project, "films", "fixture", "bookend.html"), "utf8");
+  const temp = join(project, "films", "fixture", `.tilt-test-${process.pid}.html`);
+  writeFileSync(temp, stampSettings(html, { tilt: 25 }));
+  try {
+    await assert.rejects(checkSeam({ project, entry: temp, size: { width: 800, height: 450 } }), /tilt/);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+});
+
 test("the Rendition targets 5 Mbps, lowered so a long Loop fits 6 MB", () => {
   assert.equal(renditionBitrate(4), 5_000_000);
   assert.equal(renditionBitrate(9), 5_000_000);
@@ -78,14 +101,18 @@ test("every preset exports at its size, Draft at half; a custom size at full siz
   try {
     const names = [];
     for (const [name, size] of Object.entries(PRESETS)) {
-      const { output } = await exportLoop({ project, entry: "films/fixture/hold.html", size: name, length: 0.5, outDir, quiet: true });
+      const { output, source } = await exportLoop({ project, entry: "films/fixture/hold.html", size: name, length: 0.5, outDir, quiet: true });
+      assert.equal(source, "video", "a Draft keeps the fast path");
       const v = assertRendition(output);
       assert.deepEqual([v.width, v.height], [size.width / 2, size.height / 2], name);
       names.push(basename(output));
     }
-    const { output } = await exportLoop({ project, entry: "films/fixture/hold.html", size: "322x180", final: true, length: 0.5, outDir, quiet: true });
+    const { output, source } = await exportLoop({ project, entry: "films/fixture/hold.html", size: "322x180", final: true, length: 0.5, outDir, quiet: true });
+    assert.equal(source, "png-sequence", "a Final renders lossless frames");
     const v = assertRendition(output);
     assert.deepEqual([v.width, v.height], [322, 180]);
+    // A Final goes through lossless frames and an error-diffusion RGB→YUV conversion (vr-loops ticket 02), tagged BT.709.
+    assert.deepEqual([v.color_space, v.color_transfer, v.color_primaries], ["bt709", "bt709", "bt709"], "Final tagged BT.709");
     assert.equal(basename(output), "hold-322x180-final-0.5s.mp4");
     assert.deepEqual(readdirSync(outDir).sort(), [...names, basename(output)].sort(), "only the outputs are left");
     assert.deepEqual(listFiles(project), before, "the Project is unchanged after export");
